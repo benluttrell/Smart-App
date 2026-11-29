@@ -12,6 +12,7 @@
     h1 { margin: 0 0 1.5rem; }
     h2 { margin: 0 0 1rem; font-size: 1.25rem; }
     .card { margin: 0 0 1rem; padding: clamp(1rem, 4vw, 1.5rem); background: white; border: 1px solid #d5dfe8; border-radius: 0.75rem; }
+    .identity-note { margin: 0 0 1rem; padding: 0.75rem; background: #f4f7fa; color: #43556a; border-radius: 0.5rem; }
     dl { margin: 0; }
     .identity { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 1rem; }
     dt { font-weight: 600; }
@@ -43,6 +44,7 @@
     <div id="record" hidden>
       <section class="card" aria-labelledby="identity-heading">
         <h2 id="identity-heading">Patient information</h2>
+        <p class="identity-note">Review your information below to make sure you're viewing the correct patient record.</p>
         <dl class="identity">
           <div><dt>Name</dt><dd id="name"></dd></div>
           <div><dt>Gender</dt><dd id="gender"></dd></div>
