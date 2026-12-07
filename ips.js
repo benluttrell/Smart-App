@@ -132,7 +132,7 @@ window.buildPatientSummaryDocument = async function (client, patient, categories
       case "Observation": {
         function hasValue(item) {
           const values = Object.keys(item).filter(key => /^value[A-Z]/.test(key));
-          if (values.length > 1 || (values.length && item.dataAbsentReason)) {
+          if (contradictoryObservationValue(item)) {
             throw new Error("A laboratory result has contradictory FHIR value fields.");
           }
           const value = item[values[0]];

@@ -496,11 +496,16 @@
       if (category.category) query.set("category", observationCategorySystem + "|" + category.category);
       let pageUrl = new URL(category.type + "?" + query, server);
       const visited = new Set();
-      const resources = [];
+      const matches = new Map();
       let incomplete = false;
       let total;
-      let matches = 0;
-      const identities = new Set();
+
+      function finish() {
+        return {
+          resources: [...matches.values()].map(match => match.resource).filter(Boolean),
+          incomplete: incomplete || (total !== undefined && total !== matches.size)
+        };
+      }
 
       // Request one page at a time so a later failure can preserve verified entries.
       for (let page = 0; page < summaryPageLimit; page++) {
@@ -516,7 +521,8 @@
           }
         } catch (error) {
           if (page === 0) throw error;
-          return { resources, incomplete: true };
+          incomplete = true;
+          return finish();
         }
 
         if (Object.hasOwn(bundle, "total")) {
@@ -530,17 +536,32 @@
             continue;
           }
           const resource = entry?.resource;
+          const identity = typeof resource?.id === "string" && resource.id
+            ? resource.resourceType + "/" + resource.id : Symbol();
+          const fingerprint = JSON.stringify(resource, (_, value) =>
+            value && typeof value === "object" && !Array.isArray(value)
+              ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+          const previous = matches.get(identity);
+          if (previous) {
+            if (previous.fingerprint !== fingerprint) {
+              previous.resource = undefined;
+              incomplete = true;
+            }
+            continue;
+          }
+          const match = { fingerprint, resource: undefined };
+          matches.set(identity, match);
           if (resource?.resourceType !== category.type ||
               !matchesPatient(resource[category.patientField]?.reference, server, patientPath) ||
               (category.category && !hasObservationCategory(resource, category.category)) ||
-              (category.codes && !category.codes.some(code => hasCode(resource.code, code)))) {
+              (category.codes && !category.codes.some(code => hasCode(resource.code, code))) ||
+              (resource.resourceType === "Observation" &&
+                (contradictoryObservationValue(resource) ||
+                  (Array.isArray(resource.component) && resource.component.some(contradictoryObservationValue))))) {
             incomplete = true;
             continue;
           }
-          matches++;
-          if (resource.id) identities.add(resource.resourceType + "/" + resource.id);
-          else identities.add(matches);
-          if (!enteredInError(resource)) resources.push(resource);
+          if (!enteredInError(resource)) match.resource = resource;
         }
 
         const links = Object.hasOwn(bundle, "link") ? bundle.link : [];
@@ -548,7 +569,7 @@
             !link.relation.trim() || typeof link.url !== "string" || !link.url.trim())) break;
         const nextPages = links.filter(link => link.relation === "next");
         if (!nextPages.length) {
-          return { resources, incomplete: incomplete || (total !== undefined && total !== identities.size) };
+          return finish();
         }
         if (nextPages.length !== 1) break;
         const [next] = nextPages;
@@ -563,7 +584,8 @@
             (!pageUrl.pathname.startsWith(server.pathname) && pageUrl.pathname !== server.pathname.slice(0, -1)) ||
             visited.has(pageUrl.href)) break;
       }
-      return { resources, incomplete: true };
+      incomplete = true;
+      return finish();
     }
 
     function matchesPatient(reference, server, patientPath) {
@@ -608,6 +630,11 @@
         (!components.length && !memberLabels.length) ? resultValue(item) : "";
       return [clinicalLabel(value ? name + ": " + value : name, item),
         ...components, ...memberLabels, item.effectiveDateTime || item.issued].filter(Boolean).join(" · ");
+    }
+
+    function contradictoryObservationValue(item) {
+      const fields = Object.keys(item || {}).filter(key => /^value[A-Z]/.test(key));
+      return fields.length > 1 || (fields.length > 0 && item.dataAbsentReason != null);
     }
 
     function resultValue(item) {

@@ -40,7 +40,7 @@ const fixtures = {
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: ['--no-sandbox'] });
   try {
-    for (const scenario of ['success','empty','failure','later-failure','wrong-reference','cap','foreign-next','bp-ambiguous','week9-empty','week9-failure','signed-out','launch','med-reference','med-contained','med-unresolved','duplicate','optional-failed','optional-unresolved','share-success','share-create-fails','share-upload-fails','share-blocked','share-session-change','share-omission','wrong-demographics','wrong-recent','total-mismatch','malformed-next','entered-error','session-in-flight','share-expiration','share-disclosure','invalid-med-status','invalid-med-intent','unsupported-lab','linked-lab']) {
+    for (const scenario of ['success','empty','failure','later-failure','wrong-reference','cap','foreign-next','bp-ambiguous','week9-empty','week9-failure','signed-out','launch','med-reference','med-contained','med-unresolved','duplicate','optional-failed','optional-unresolved','share-success','share-create-fails','share-upload-fails','share-blocked','share-session-change','share-omission','wrong-demographics','wrong-recent','total-mismatch','malformed-next','entered-error','session-in-flight','share-expiration','share-disclosure','invalid-med-status','invalid-med-intent','unsupported-lab','linked-lab','identical-pages','conflict-forward','conflict-reverse','contradictory-values']) {
       const page = await browser.newPage({viewport:{width:320,height:700}});
       const requests = [], errors = [], hosting = [];
       if (scenario === 'share-expiration') await page.clock.install();
@@ -48,7 +48,8 @@ const fixtures = {
       let startPending;
       const pending = new Promise(resolve => { startPending = resolve; });
       const finish = new Promise(resolve => { finishPending = resolve; });
-      const sandbox = scenario.startsWith('share-');
+      const sandbox = scenario.startsWith('share-') || scenario === 'duplicate';
+      const conflictingPages = ['conflict-forward','conflict-reverse'].includes(scenario);
       const serverUrl = sandbox ? 'https://launch.smarthealthit.org/v/r4/sim/ZmljdGlvbmFs/fhir' : base.slice(0,-1);
       const server = new URL(serverUrl);
       const state = { serverUrl, key:'mock-state', tokenResponse:{patient:'p1',access_token:'DO-NOT-SEND-SMART-TOKEN'}, expiresAt:Math.floor(Date.now()/1000)+7200 };
@@ -97,6 +98,21 @@ const fixtures = {
           return respond({resourceType:'Medication',id:'med-1',code:{coding:[{system:'http://www.nlm.nih.gov/research/umls/rxnorm',code:'1049630'}],text:'Referenced medication'}});
         }
         assert.equal(url.searchParams.get('patient'), 'p1');
+        const number = Number(url.searchParams.get('page') || '1');
+        const nextPage = number === 1 ? '?'+new URLSearchParams({...Object.fromEntries(url.searchParams),page:'2'}) : null;
+        if (type === 'Observation' && (scenario === 'identical-pages' || conflictingPages)) {
+          const recent = url.searchParams.has('code');
+          const record = recent ? {...week9[2],id:'repeated-hdl'} : {...laboratory,id:'repeated-lab'};
+          if (conflictingPages && (number === 1) === (scenario === 'conflict-forward')) {
+            record.valueQuantity = {value:35,unit:'mg/dL'};
+          }
+          const result = number === 1 ? record : Object.fromEntries(Object.entries(record).reverse());
+          return respond({...bundle([result],nextPage),total:1});
+        }
+        if (type === 'Observation' && scenario === 'contradictory-values') {
+          const record = url.searchParams.has('code') ? week9[2] : laboratory;
+          return respond(bundle([{...record,dataAbsentReason:{text:'not performed'}}]));
+        }
         if (url.searchParams.has('code')) {
           if (scenario === 'session-in-flight') {
             startPending();
@@ -146,11 +162,12 @@ const fixtures = {
           {...problem('Invalid diagnosis'),verificationStatus:{coding:[{code:'entered-in-error'}]}},
           {...problem('Historical diagnosis'),id:'historic',clinicalStatus:{coding:[{code:'resolved'}]}}
         ]));
-        if (scenario === 'duplicate') return respond(bundle([problem('First result'),problem('Conflicting result')]));
-        const number = Number(url.searchParams.get('page') || '1');
+        if (scenario === 'duplicate') return respond({...bundle([problem(number === 1 ? 'First result' : 'Conflicting result')],nextPage),total:1});
         if (scenario === 'wrong-reference') return respond(bundle([
-          problem('Different patient','Patient/p2'), problem('Different server','https://elsewhere.test/r4/Patient/p1'),
-          problem('Missing reference',''), problem('Verified reference',base+'Patient/p1/_history/2')
+          {...problem('Different patient','Patient/p2'),id:'wrong-patient'},
+          {...problem('Different server','https://elsewhere.test/r4/Patient/p1'),id:'wrong-server'},
+          {...problem('Missing reference',''),id:'missing-reference'},
+          problem('Verified reference',base+'Patient/p1/_history/2')
         ]));
         if (scenario === 'later-failure' && number === 2) return respond({},500);
         const next = scenario === 'foreign-next' ? 'https://elsewhere.test/r4/Condition?patient=p1'
@@ -174,6 +191,27 @@ const fixtures = {
         assert.equal(await page.locator('#name').textContent(),'');
         assert.equal(await page.locator('#summary-categories').textContent(),'');
         assert.equal(await page.locator('#height').textContent(),'');
+      } else if (conflictingPages || scenario === 'contradictory-values') {
+        await page.getByText('Recent results are incomplete.', {exact:false}).waitFor();
+        const clinical = page.locator('.summary-category').filter({has:page.getByRole('heading',{name:'Laboratory results'})});
+        await clinical.getByText('Incomplete results.', {exact:false}).waitFor();
+        assert(await page.locator('#results').isHidden());
+        assert.equal(await page.locator('#hdl').textContent(),'');
+        assert.equal(await clinical.locator('li').count(),0);
+        await page.getByRole('button',{name:'Create IPS preview'}).click();
+        await page.locator('#ips-preview').waitFor();
+        assert.match(await page.locator('#ips-warnings').textContent(),/Laboratory results omitted/);
+      } else if (scenario === 'identical-pages') {
+        await page.locator('#results').waitFor();
+        assert.match(await page.locator('#hdl').textContent(),/56 mg\/dL/);
+        const clinical = page.locator('.summary-category').filter({has:page.getByRole('heading',{name:'Laboratory results'})});
+        await clinical.getByText('Glucose: 92 mg/dL', {exact:false}).waitFor();
+        assert.equal(await clinical.locator('li').count(),1);
+        assert.doesNotMatch(await clinical.innerText(),/Incomplete/);
+        await page.getByRole('button',{name:'Create IPS preview'}).click();
+        await page.locator('#ips-preview').waitFor();
+        const preview = JSON.parse(await page.locator('#ips-preview').textContent());
+        assert.equal(preview.entry.filter(entry=>entry.resource.id==='repeated-lab').length,1);
       } else if (scenario === 'wrong-recent') {
         await page.getByText('Recent results are incomplete.', {exact:false}).waitFor();
         assert(await page.locator('#results').isHidden());
@@ -204,16 +242,16 @@ const fixtures = {
         assert.equal(await page.locator('#summary-categories img').count(), 0);
         const control = page.getByRole('button', {name:'Create IPS preview'});
         const status = page.locator('#ips-status');
-        if (['failure','later-failure','wrong-reference','cap','foreign-next','total-mismatch','malformed-next'].includes(scenario)) {
+        if (['failure','later-failure','wrong-reference','cap','foreign-next','total-mismatch','malformed-next','duplicate'].includes(scenario)) {
           await page.getByText('Preview unavailable. Retrieval failed', {exact:false}).waitFor();
           assert(await control.isDisabled());
           assert(await page.locator('#ips-preview').isHidden());
         }
-        if (['success','empty','duplicate','med-reference','med-contained','med-unresolved','optional-failed','optional-unresolved'].includes(scenario)) {
+        if (['success','empty','med-reference','med-contained','med-unresolved','optional-failed','optional-unresolved'].includes(scenario)) {
           await control.click();
-          if (['duplicate','med-unresolved'].includes(scenario)) {
+          if (scenario === 'med-unresolved') {
             await page.getByText('Preview unavailable.', {exact:false}).waitFor();
-            assert.match(await status.textContent(), scenario === 'duplicate' ? /Conflicting records/ : /referenced medication could not be read/);
+            assert.match(await status.textContent(), /referenced medication could not be read/);
             assert(await page.locator('#ips-preview').isHidden());
           } else {
             await page.locator('#ips-preview').waitFor();
@@ -275,9 +313,10 @@ const fixtures = {
           const share = page.getByRole('button',{name:'Create health link'});
           const confirm = page.getByRole('button',{name:'Confirm encrypted upload'});
           const status = page.locator('#share-status');
-          if (scenario === 'share-blocked') {
+          if (['share-blocked','duplicate'].includes(scenario)) {
             await page.getByText('Preview unavailable. Retrieval failed', {exact:false}).waitFor();
             assert(await share.isDisabled());
+            if (scenario === 'duplicate') assert.doesNotMatch(summary,/First result|Conflicting result/);
             assert.equal(hosting.length,0);
           } else {
             await control.click();
