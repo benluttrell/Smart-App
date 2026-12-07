@@ -2,9 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="referrer" content="no-referrer">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>My record | SMART Patient App</title>
   <script src="https://cdn.jsdelivr.net/npm/fhirclient@3.0.1/bundle/fhir-client.js"></script>
+  <script src="./ips.js" defer></script>
+  <script src="./shl.js" defer></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"
+    integrity="sha384-3zSEDfvllQohrq0PHL1fOXJuC/jSOO34H46t6UQfobFOmxE5BpjjaIJY5F2/bMnU"
+    crossorigin="anonymous" defer></script>
   <style>
     body { margin: 0; background: #f4f7fa; color: #182638; font: 1rem/1.55 system-ui, sans-serif; }
     main { max-width: 44rem; margin: 0 auto; padding: clamp(1rem, 5vw, 2.5rem); }
@@ -20,6 +26,15 @@
     .result { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 0.75rem; padding: 0.75rem 0; border-top: 1px solid #d5dfe8; }
     .result dd { margin: 0; }
     .result-date { display: block; color: #43556a; font-size: 0.875rem; }
+    .summary-category { padding: 0.75rem 0; border-top: 1px solid #d5dfe8; overflow-wrap: anywhere; }
+    .summary-category h3 { margin: 0; font-size: 1rem; }
+    .summary-category p, .summary-category ul { margin: 0.35rem 0 0; }
+    .summary-category ul { padding-inline-start: 1.25rem; }
+    #ips-preview { max-height: 28rem; overflow: auto; padding: 0.75rem; background: #f4f7fa; white-space: pre-wrap; overflow-wrap: anywhere; }
+    button, textarea { font: inherit; }
+    #share-link { box-sizing: border-box; display: block; width: 100%; min-height: 6rem; overflow-wrap: anywhere; }
+    #share-qr { box-sizing: border-box; padding: 0.6rem; width: min(100%, 17rem); background: white; }
+    #share-qr canvas, #share-qr img { max-width: 100%; height: auto; image-rendering: pixelated; }
     a { color: #155386; }
     @media (max-width: 26rem) {
       .result { grid-template-columns: 1fr; gap: 0.125rem; }
@@ -64,6 +79,41 @@
         </dl>
       </section>
 
+      <section class="card" aria-labelledby="summary-heading">
+        <h2 id="summary-heading">Patient Summary</h2>
+        <div id="summary-categories"></div>
+        <div class="summary-category">
+          <h3 id="ips-heading">Educational IPS preview</h3>
+          <p>Create a FHIR document from the sandbox record to inspect locally in this browser.</p>
+          <p><button id="ips-create" type="button" disabled>Create IPS preview</button></p>
+          <p id="ips-status" role="status">Waiting for the clinical searches to finish…</p>
+          <ul id="ips-warnings" hidden></ul>
+          <pre id="ips-preview" aria-labelledby="ips-heading" tabindex="0" hidden></pre>
+        </div>
+        <div class="summary-category">
+          <h3>SMART Health Link</h3>
+          <p>Educational demonstration for fictional SMART sandbox data only. Formal IPS profile conformance remains unverified.</p>
+          <p>Anyone with the link or QR code may be able to access the summary. Use only with people you intend to share it with.</p>
+          <p><button id="share-create" type="button" disabled>Create health link</button></p>
+          <p id="share-status" role="status">Create a valid IPS preview to enable sharing in the SMART sandbox.</p>
+          <div id="share-review" hidden>
+            <p id="share-patient"></p>
+            <p id="share-sections"></p>
+            <ul id="share-warnings" hidden></ul>
+            <p>If you confirm, the encrypted summary will be sent to the public demo host api.vaxx.link. The app requests a one-hour expiration. Signing out clears this page but does not deactivate an already shared link. The host’s retention policy is unverified.</p>
+            <button id="share-confirm" type="button">Confirm encrypted upload</button>
+            <button id="share-cancel" type="button">Cancel</button>
+          </div>
+          <div id="share-result" hidden>
+            <label for="share-link">SMART Health Link viewer URL</label>
+            <p id="share-expiration"></p>
+            <textarea id="share-link" readonly spellcheck="false"></textarea>
+            <p><a id="share-viewer" target="_blank" rel="noopener noreferrer">Open in SMART Health Link viewer</a></p>
+            <div id="share-qr" role="img" aria-label="QR code for the SMART Health Link"></div>
+          </div>
+        </div>
+      </section>
+
       <p><a href="./" id="sign-out">Sign out</a></p>
     </div>
 
@@ -73,6 +123,7 @@
     var params = new URLSearchParams(location.search);
     var cameBackFromAuth = params.has("code") || params.has("error") || params.has("state");
 
+    const recordLifetime = new AbortController();
     const loinc = "http://loinc.org";
     const codes = {
       height: "8302-2",
@@ -83,14 +134,47 @@
       ldl: "13457-7"
     };
 
+    const observationCategorySystem = "http://terminology.hl7.org/CodeSystem/observation-category";
+    const summaryCategories = [
+      { title: "Problems", type: "Condition", ipsCode: "11450-4", required: true, patientField: "subject",
+        label: item => clinicalLabel(clinicalCode(item.code) || "Problem not specified", item) },
+      { title: "Allergies", type: "AllergyIntolerance", ipsCode: "48765-2", required: true, patientField: "patient",
+        label: item => clinicalLabel(clinicalCode(item.code) || "Allergen not specified", item) },
+      { title: "Medication orders", type: "MedicationRequest", ipsCode: "10160-0", required: true, patientField: "subject",
+        label: item => [
+          clinicalCode(item.medicationCodeableConcept) || item.medicationReference?.display || "Medication not specified",
+          item.status, item.intent
+        ].filter(Boolean).join(" · ") },
+      { title: "Immunizations", type: "Immunization", ipsCode: "11369-6", patientField: "patient",
+        label: item => [clinicalCode(item.vaccineCode) || "Vaccine not specified",
+          item.status, item.occurrenceDateTime || item.occurrenceString].filter(Boolean).join(" · ") },
+      { title: "Laboratory results", type: "Observation", ipsCode: "30954-2", patientField: "subject",
+        category: "laboratory",
+        label: laboratoryResult }
+    ];
+    const summaryPageLimit = 10;
+
     // Restore the SMART session, read the Patient, then load results below the identity.
     async function loadRecord() {
       const loading = document.getElementById("identity-loading");
       let client;
+      let patient;
+      let current;
       try {
         client = await FHIR.oauth2.ready();
-        showPatient(await client.patient.read());
+        if (recordLifetime.signal.aborted) return;
+        const patientId = client.patient.id;
+        if (!validPatientId(patientId)) throw new Error("No valid patient ID in the SMART session.");
+        current = watchPatientSession(client, patientId);
+        if (!current()) return;
+        patient = await client.patient.read({ signal: recordLifetime.signal, redirect: "error" });
+        if (!current()) return;
+        if (patient?.resourceType !== "Patient" || patient.id !== patientId) {
+          throw new Error("The returned Patient does not match the authorized patient.");
+        }
+        showPatient(patient);
       } catch (error) {
+        if (recordLifetime.signal.aborted) return;
         document.getElementById("signed-out").hidden = false;
         if (cameBackFromAuth || client) {
           showError(error);
@@ -100,32 +184,455 @@
         loading.hidden = true;
       }
 
+      prepareIpsPreview(client, patient, current);
+
       const status = document.getElementById("results-status");
       try {
-        const observations = await readObservations(client);
-        showResults(observations);
-        status.textContent = observations.length
-          ? ""
-          : "This sandbox patient has no matching observations.";
-        status.hidden = observations.length > 0;
+        const result = await readSummaryCategory(client, { type: "Observation", patientField: "subject",
+          codes: Object.values(codes) }, current);
+        if (!current()) return;
+        if (result.incomplete) {
+          status.textContent = "Recent results are incomplete. Measurements are hidden until the search can be verified.";
+          return;
+        }
+        showResults(result.resources);
+        status.textContent = result.resources.length ? "" : "This sandbox patient has no matching observations.";
+        status.hidden = result.resources.length > 0;
       } catch {
+        if (!current()) return;
         status.classList.add("error");
         status.textContent = "Recent results could not be loaded. Try reloading the page or signing out and signing in again.";
       }
     }
 
-    // Read all pages of matching Observations using the patient ID from the SMART session.
-    async function readObservations(client) {
-      if (!client.patient.id) {
-        throw new Error("No patient in the SMART session");
+    function validPatientId(id) {
+      return typeof id === "string" && /^[A-Za-z0-9.-]{1,64}$/.test(id) && id !== "." && id !== "..";
+    }
+
+    function watchPatientSession(client, patientId) {
+      const { key, serverUrl } = client.state;
+      const signal = recordLifetime.signal;
+      function current() {
+        if (signal.aborted) return false;
+        try {
+          const state = JSON.parse(sessionStorage.getItem(key));
+          if (JSON.parse(sessionStorage.getItem("SMART_KEY")) === key &&
+              state?.serverUrl === serverUrl && state.tokenResponse?.patient === patientId &&
+              state.tokenResponse.access_token && (!state.expiresAt || state.expiresAt > Date.now() / 1000) &&
+              client.patient.id === patientId) return true;
+        } catch {
+          // Unreadable authorization state is invalid.
+        }
+        recordLifetime.abort();
+        return false;
       }
-      const query = new URLSearchParams({
-        patient: client.patient.id,
-        code: Object.values(codes).map(code => loinc + "|" + code).join(",")
+      window.addEventListener("storage", current, { signal });
+      document.addEventListener("visibilitychange", current, { signal });
+      const timer = setInterval(current, 1000);
+      signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+      return current;
+    }
+
+    async function prepareIpsPreview(client, patient, current) {
+      const button = document.getElementById("ips-create");
+      const status = document.getElementById("ips-status");
+      const warnings = document.getElementById("ips-warnings");
+      const preview = document.getElementById("ips-preview");
+      const sharing = setupHealthLink(client, patient, current);
+      const settled = await Promise.allSettled(summaryCategories.map(category => loadSummaryCategory(client, category, current)));
+      const results = settled.map(result => result.status === "fulfilled" ? result.value : undefined);
+      if (!current()) return;
+      const blocked = summaryCategories.filter((category, index) =>
+        category.required && (!results[index] || results[index].incomplete));
+      if (blocked.length) {
+        status.textContent = "Preview unavailable. Retrieval failed or was incomplete for: " +
+          blocked.map(category => category.title).join(", ") + ".";
+        return;
+      }
+
+      status.textContent = "Ready to assemble the educational document.";
+      button.disabled = false;
+      button.addEventListener("click", async () => {
+        if (!current()) return;
+        sharing.setPreview(null);
+        button.disabled = true;
+        preview.hidden = warnings.hidden = true;
+        preview.textContent = warnings.textContent = "";
+        status.textContent = "Checking and assembling the document…";
+        try {
+          const result = await window.buildPatientSummaryDocument(client, patient, summaryCategories, results, recordLifetime.signal);
+          if (!current()) return;
+          preview.textContent = JSON.stringify(result.bundle, null, 2);
+          for (const warning of result.warnings) {
+            const item = document.createElement("li");
+            item.textContent = warning;
+            warnings.append(item);
+          }
+          warnings.hidden = !result.warnings.length;
+          preview.hidden = false;
+          sharing.setPreview(result);
+          status.textContent = "Document ready. Local structural checks passed. Formal IPS conformance has not been established.";
+        } catch (error) {
+          if (!recordLifetime.signal.aborted) status.textContent = "Preview unavailable. " + error.message;
+        } finally {
+          if (!recordLifetime.signal.aborted) button.disabled = false;
+        }
       });
-      // A page limit of zero tells fhirclient to follow every next-page link.
-      const resources = await client.request("Observation?" + query, { flat: true, pageLimit: 0 });
-      return resources.filter(resource => resource?.resourceType === "Observation");
+    }
+
+    function setupHealthLink(client, patient, current) {
+      const elements = Object.fromEntries(["create", "status", "review", "patient", "sections", "warnings",
+        "confirm", "cancel", "result", "link", "viewer", "qr", "expiration"].map(name =>
+        [name, document.getElementById("share-" + name)]));
+      const signal = recordLifetime.signal;
+      const previewButton = document.getElementById("ips-create");
+      let preview = null;
+      let uploading = false;
+      const { serverUrl } = client.state;
+      let expiryTimer;
+      let displayedLink;
+      const sandbox = /^https:\/\/launch\.smarthealthit\.org\/v\/r4\/sim\/[A-Za-z0-9_-]+\/fhir\/?$/.test(serverUrl);
+
+      const activeSandboxSession = () => sandbox && current();
+
+      function clearShareOutput() {
+        elements.review.hidden = elements.warnings.hidden = elements.result.hidden = true;
+        elements.patient.textContent = elements.sections.textContent = elements.warnings.textContent = "";
+        clearTimeout(expiryTimer);
+        displayedLink = undefined;
+        elements.expiration.textContent = "";
+        elements.link.value = "";
+        elements.viewer.removeAttribute("href");
+        elements.qr.replaceChildren();
+        elements.qr.removeAttribute("title");
+      }
+
+      function setPreview(result) {
+        clearShareOutput();
+        preview = result;
+        elements.create.disabled = !result || !activeSandboxSession();
+        elements.status.textContent = !sandbox
+          ? "Sharing is available only in the authorized SMART Health IT R4 simulator."
+          : elements.create.disabled ? "An active sandbox session and a valid IPS preview are required."
+            : "Review the patient and sections before uploading.";
+      }
+
+      function checkSession() {
+        if (!activeSandboxSession()) {
+          recordLifetime.abort();
+          throw new Error("The sandbox session ended or changed. Sign in again before sharing.");
+        }
+      }
+
+      signal.addEventListener("abort", () => {
+        setPreview(null);
+        previewButton.disabled = true;
+        document.getElementById("ips-preview").textContent = "";
+        document.getElementById("ips-preview").hidden = true;
+        document.getElementById("ips-warnings").textContent = "";
+        document.getElementById("ips-warnings").hidden = true;
+        document.getElementById("ips-status").textContent = "Patient session ended. Sign in again to create a preview.";
+        elements.status.textContent = "Patient session ended. Sharing information has been cleared from this page.";
+      }, { once: true });
+
+      elements.create.addEventListener("click", () => {
+        if (uploading || !preview) return;
+        if (!activeSandboxSession()) {
+          recordLifetime.abort();
+          return;
+        }
+        clearShareOutput();
+        elements.status.textContent = "Review the summary and confirm to upload.";
+        elements.patient.textContent = "Patient: " + formatName(patient) + " · Birth date: " + patient.birthDate;
+        elements.sections.textContent = "Sections included: " +
+          preview.bundle.entry[0].resource.section.map(section => section.title).join(", ") + ".";
+        for (const warning of [preview.disclosure, ...preview.warnings]) {
+          const item = document.createElement("li");
+          item.textContent = warning;
+          elements.warnings.append(item);
+        }
+        elements.warnings.hidden = false;
+        elements.review.hidden = false;
+        elements.confirm.focus();
+      }, { signal });
+
+      elements.cancel.addEventListener("click", () => {
+        elements.review.hidden = true;
+        elements.status.textContent = "Upload canceled.";
+        elements.create.focus();
+      }, { signal });
+
+      elements.confirm.addEventListener("click", async () => {
+        if (uploading || !preview || elements.review.hidden) return;
+        if (!activeSandboxSession()) {
+          recordLifetime.abort();
+          return;
+        }
+        uploading = true;
+        elements.review.hidden = true;
+        elements.create.disabled = previewButton.disabled = true;
+        try {
+          const link = await window.createSandboxHealthLink(
+            JSON.stringify(preview.bundle, null, 2), signal, checkSession,
+            message => { elements.status.textContent = message; }
+          );
+          if (!activeSandboxSession()) return;
+          const { url, exp } = link;
+          displayedLink = link;
+          const expire = () => {
+            if (displayedLink !== link || signal.aborted) return;
+            clearShareOutput();
+            elements.status.textContent = "The requested link expiration has passed. Host deactivation is unverified.";
+          };
+          const remaining = exp * 1000 - Date.now();
+          if (remaining <= 0) {
+            expire();
+            return;
+          }
+          expiryTimer = setTimeout(expire, remaining);
+          elements.expiration.textContent = "Requested expiration: " + new Date(exp * 1000).toLocaleString();
+          elements.link.value = url;
+          elements.viewer.href = url;
+          elements.result.hidden = false;
+          try {
+            new QRCode(elements.qr, { text: url, width: 248, height: 248, correctLevel: QRCode.CorrectLevel.M });
+            elements.qr.removeAttribute("title");
+            elements.status.textContent = "Health link ready. Scan the QR code or copy the viewer URL.";
+          } catch {
+            elements.qr.replaceChildren();
+            elements.status.textContent = "Health link ready. The QR code could not be generated. Copy or open the viewer URL.";
+          }
+        } catch (error) {
+          if (!signal.aborted) elements.status.textContent = "Could not create the health link. " + error.message;
+        } finally {
+          uploading = false;
+          if (!signal.aborted) {
+            elements.create.disabled = !activeSandboxSession();
+            previewButton.disabled = false;
+          }
+        }
+      }, { signal });
+
+      document.addEventListener("visibilitychange", () => {
+        if (displayedLink && displayedLink.exp * 1000 <= Date.now()) {
+          clearShareOutput();
+          elements.status.textContent = "The requested link expiration has passed. Host deactivation is unverified.";
+        }
+      }, { signal });
+      setPreview(null);
+      return { setPreview };
+    }
+
+    async function loadSummaryCategory(client, category, current) {
+      const group = document.createElement("div");
+      group.className = "summary-category";
+      const heading = document.createElement("h3");
+      heading.textContent = category.title;
+      const status = document.createElement("p");
+      status.setAttribute("role", "status");
+      status.textContent = "Loading…";
+      group.append(heading, status);
+      document.getElementById("summary-categories").append(group);
+
+      let result;
+      try {
+        result = await readSummaryCategory(client, category, current);
+        if (!current()) return;
+      } catch {
+        if (!current()) return;
+        status.classList.add("error");
+        status.textContent = "Could not load this section. Try reloading or signing in again.";
+        return;
+      }
+
+      if (result.incomplete) {
+        status.textContent = result.resources.length
+          ? "Incomplete results. Showing only entries that could be retrieved and verified."
+          : "Incomplete results. No entries could be retrieved and verified.";
+      } else if (!result.resources.length) {
+        status.textContent = "No records found.";
+      } else {
+        status.hidden = true;
+      }
+
+      if (result.resources.length) {
+        const list = document.createElement("ul");
+        for (const resource of result.resources) {
+          const item = document.createElement("li");
+          const members = category.type === "Observation" ? (resource.hasMember || []).map(member => {
+            const server = client.state.serverUrl.replace(/\/+$/, "") + "/";
+            let target;
+            try {
+              const url = new URL(member.reference, server).href;
+              target = result.resources.find(candidate => new URL("Observation/" + candidate.id, server).href === url);
+            } catch {
+              // Show an explicit unavailable message for a malformed member.
+            }
+            return "Linked member: " + (target ? laboratoryResult(target) : "details unavailable in this view");
+          }) : [];
+          item.textContent = category.label(resource, members);
+          list.append(item);
+        }
+        group.append(list);
+      }
+      return result;
+    }
+
+    async function readSummaryCategory(client, category, current) {
+      const patientId = client.patient.id;
+      if (!validPatientId(patientId)) {
+        throw new Error("No valid patient ID in the SMART session");
+      }
+      const server = new URL(client.state.serverUrl);
+      if (server.protocol !== "https:" || server.username || server.password || server.search || server.hash) {
+        throw new Error("The authorized FHIR endpoint URL is invalid.");
+      }
+      server.pathname = server.pathname.replace(/\/+$/, "") + "/";
+      server.search = "";
+      server.hash = "";
+      const patientPath = new URL("Patient/" + patientId, server).href;
+      const query = new URLSearchParams({ patient: patientId, _count: "20" });
+      if (category.codes) query.set("code", category.codes.map(code => loinc + "|" + code).join(","));
+      if (category.category) query.set("category", observationCategorySystem + "|" + category.category);
+      let pageUrl = new URL(category.type + "?" + query, server);
+      const visited = new Set();
+      const resources = [];
+      let incomplete = false;
+      let total;
+      let matches = 0;
+      const identities = new Set();
+
+      // Request one page at a time so a later failure can preserve verified entries.
+      for (let page = 0; page < summaryPageLimit; page++) {
+        visited.add(pageUrl.href);
+        let bundle;
+        try {
+          if (!current()) throw new Error("Patient session ended");
+          bundle = await client.request({ url: pageUrl.href, redirect: "error", signal: recordLifetime.signal }, { pageLimit: 1 });
+          if (!current()) throw new Error("Patient session ended");
+          if (bundle?.resourceType !== "Bundle" || bundle.type !== "searchset" ||
+              (bundle.entry != null && !Array.isArray(bundle.entry))) {
+            throw new Error("Expected a FHIR search results Bundle");
+          }
+        } catch (error) {
+          if (page === 0) throw error;
+          return { resources, incomplete: true };
+        }
+
+        if (Object.hasOwn(bundle, "total")) {
+          if (!Number.isInteger(bundle.total) || bundle.total < 0 || (total !== undefined && bundle.total !== total)) incomplete = true;
+          else total = bundle.total;
+        }
+        for (const entry of bundle.entry || []) {
+          if (entry?.search?.mode === "include") continue;
+          if (entry?.search?.mode && entry.search.mode !== "match") {
+            incomplete = true;
+            continue;
+          }
+          const resource = entry?.resource;
+          if (resource?.resourceType !== category.type ||
+              !matchesPatient(resource[category.patientField]?.reference, server, patientPath) ||
+              (category.category && !hasObservationCategory(resource, category.category)) ||
+              (category.codes && !category.codes.some(code => hasCode(resource.code, code)))) {
+            incomplete = true;
+            continue;
+          }
+          matches++;
+          if (resource.id) identities.add(resource.resourceType + "/" + resource.id);
+          else identities.add(matches);
+          if (!enteredInError(resource)) resources.push(resource);
+        }
+
+        const links = Object.hasOwn(bundle, "link") ? bundle.link : [];
+        if (!Array.isArray(links) || links.some(link => typeof link?.relation !== "string" ||
+            !link.relation.trim() || typeof link.url !== "string" || !link.url.trim())) break;
+        const nextPages = links.filter(link => link.relation === "next");
+        if (!nextPages.length) {
+          return { resources, incomplete: incomplete || (total !== undefined && total !== identities.size) };
+        }
+        if (nextPages.length !== 1) break;
+        const [next] = nextPages;
+        if (typeof next.url !== "string" || !next.url.trim()) break;
+        try {
+          pageUrl = new URL(next.url, pageUrl);
+        } catch {
+          break;
+        }
+        // Keep authenticated pagination on the authorized FHIR server and stop cycles.
+        if (pageUrl.origin !== server.origin || pageUrl.username || pageUrl.password || pageUrl.hash ||
+            (!pageUrl.pathname.startsWith(server.pathname) && pageUrl.pathname !== server.pathname.slice(0, -1)) ||
+            visited.has(pageUrl.href)) break;
+      }
+      return { resources, incomplete: true };
+    }
+
+    function matchesPatient(reference, server, patientPath) {
+      if (typeof reference !== "string" || !reference.trim()) return false;
+      try {
+        const url = new URL(reference, server);
+        if (url.username || url.password || url.hash || url.search) return false;
+        return url.href.replace(/\/_history\/[A-Za-z0-9.-]{1,64}$/, "") === patientPath;
+      } catch {
+        return false;
+      }
+    }
+
+    function hasObservationCategory(resource, code) {
+      return Array.isArray(resource.category) && resource.category.some(concept =>
+        Array.isArray(concept?.coding) && concept.coding.some(coding =>
+          coding?.system === observationCategorySystem && coding.code === code));
+    }
+
+    function clinicalCode(concept) {
+      const coding = concept?.coding?.[0];
+      return concept?.text || coding?.display || coding?.code || "";
+    }
+
+    function enteredInError(item) {
+      return item.status === "entered-in-error" ||
+        item.verificationStatus?.coding?.some(coding => coding?.code === "entered-in-error");
+    }
+
+    function clinicalLabel(name, item) {
+      const statuses = [item.status, clinicalCode(item.clinicalStatus), clinicalCode(item.verificationStatus)].filter(Boolean);
+      return [name, ...(statuses.length ? statuses : ["Status not supplied"])].join(" · ");
+    }
+
+    function laboratoryResult(item, members = []) {
+      const name = clinicalCode(item.code) || "Laboratory test";
+      const components = (item.component || []).map(component =>
+        (clinicalCode(component.code) || "Component") + ": " + resultValue(component));
+      const memberLabels = members.length ? members : (item.hasMember || []).map(member =>
+        "Linked member: " + (member.display || "result details not shown in this view"));
+      const value = Object.keys(item).some(key => /^value[A-Z]/.test(key)) || item.dataAbsentReason ||
+        (!components.length && !memberLabels.length) ? resultValue(item) : "";
+      return [clinicalLabel(value ? name + ": " + value : name, item),
+        ...components, ...memberLabels, item.effectiveDateTime || item.issued].filter(Boolean).join(" · ");
+    }
+
+    function resultValue(item) {
+      const valueField = Object.keys(item).find(key => /^value[A-Z]/.test(key));
+      if (!valueField) return item.dataAbsentReason
+        ? "Unavailable: " + (clinicalCode(item.dataAbsentReason) || "reason unspecified") : "Result not recorded";
+      const value = item[valueField];
+      const measure = part => formatQuantity(quantity({ valueQuantity: part }));
+      const text = {
+        valueQuantity: () => [value?.comparator, measure(value)].filter(Boolean).join(" "),
+        valueCodeableConcept: () => clinicalCode(value),
+        valueString: () => typeof value === "string" ? value : "",
+        valueBoolean: () => typeof value === "boolean" ? String(value) : "",
+        valueInteger: () => Number.isInteger(value) ? String(value) : "",
+        valueRange: () => [value?.low && "Low " + measure(value.low), value?.high && "High " + measure(value.high)].filter(Boolean).join(", "),
+        valueRatio: () => {
+          const numerator = measure(value?.numerator);
+          const denominator = measure(value?.denominator);
+          return numerator && denominator ? numerator + " / " + denominator : "";
+        },
+        valueTime: () => typeof value === "string" ? value : "",
+        valueDateTime: () => typeof value === "string" ? value : "",
+        valuePeriod: () => [value?.start && "From " + value.start, value?.end && "To " + value.end].filter(Boolean).join(" ")
+      }[valueField];
+      return (text && text()) || "Unsupported or unavailable result representation (" + valueField + ")";
     }
 
     // Match a LOINC coding so only the requested measurements appear.
@@ -180,17 +687,17 @@
         const key = JSON.stringify([date, observation.encounter?.reference]);
         if (!events.has(key)) events.set(key, { date, upper: [], lower: [] });
         const event = events.get(key);
-        (isUpper ? event.upper : event.lower).push(quantity(observation));
+        (isUpper ? event.upper : event.lower).push({ quantity: quantity(observation), status: observation.status || "Status not supplied" });
       }
 
       let newest;
       for (const event of events.values()) {
         // Multiple readings of either kind make this event ambiguous.
         if (event.upper.length !== 1 || event.lower.length !== 1) continue;
-        const [upper] = event.upper;
-        const [lower] = event.lower;
+        const [{ quantity: upper, status: upperStatus }] = event.upper;
+        const [{ quantity: lower, status: lowerStatus }] = event.lower;
         if (upper && lower && (!newest || Date.parse(event.date) > Date.parse(newest.date))) {
-          newest = { upper, lower, date: event.date };
+          newest = { upper, lower, date: event.date, status: [upperStatus, lowerStatus].filter((status, index, all) => status && all.indexOf(status) === index).join(" / ") };
         }
       }
       return newest;
@@ -202,7 +709,7 @@
       const upper = quantity(panel?.component?.find(component => hasCode(component.code, codes.systolic)));
       const lower = quantity(panel?.component?.find(component => hasCode(component.code, codes.diastolic)));
       const reading = upper && lower
-        ? { upper, lower, date: resultDate(panel) }
+        ? { upper, lower, date: resultDate(panel), status: panel.status || "Status not supplied" }
         : latestSeparatePressure(observations);
 
       if (!reading) {
@@ -212,14 +719,15 @@
       const value = reading.upper.unit === reading.lower.unit
         ? reading.upper.value + "/" + formatQuantity(reading.lower)
         : formatQuantity(reading.upper) + " / " + formatQuantity(reading.lower);
-      showResult("blood-pressure", value, [[reading.date, ""]]);
+      showResult("blood-pressure", value + (reading.status ? " · " + reading.status : ""), [[reading.date, ""]]);
     }
 
     // Fill all four rows, including placeholders for measurements the patient lacks.
     function showResults(observations) {
       for (const row of ["height", "hdl", "ldl"]) {
         const observation = latest(observations, codes[row]);
-        showResult(row, formatQuantity(quantity(observation)), [[resultDate(observation), ""]]);
+        const value = observation && resultValue(observation);
+        showResult(row, value ? clinicalLabel(value, observation) : value, [[resultDate(observation), ""]]);
       }
       showBloodPressure(observations);
       document.getElementById("results").hidden = false;
@@ -240,10 +748,23 @@
       }
     }
 
+    window.addEventListener("pagehide", () => recordLifetime.abort());
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) location.reload();
+    });
+    recordLifetime.signal.addEventListener("abort", () => {
+      document.getElementById("record").hidden = true;
+      for (const id of ["name", "gender", "birth-date", "age", "height", "blood-pressure", "hdl", "ldl", "summary-categories"]) {
+        document.getElementById(id).replaceChildren();
+      }
+      document.getElementById("signed-out").hidden = false;
+      document.getElementById("identity-loading").hidden = true;
+    }, { once: true });
     loadRecord();
 
     document.getElementById("sign-out").addEventListener("click", function (event) {
       event.preventDefault();
+      recordLifetime.abort();
       sessionStorage.clear();
       location.href = "./";
     });
